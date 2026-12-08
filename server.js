@@ -23,7 +23,7 @@ const MUTATING_ACTIONS = new Set([
   'seekBy', 'seekTo', 'setBass', 'bassBy', 'reloadExtension', 'cleanupYouTube',
   'screensOff', 'setStopAfter', 'toggleStopAfter',
   'queueAdd', 'queueRemove', 'queueMove', 'queueClear', 'queuePlay', 'ytQueuePlay',
-  'selectTab',
+  'selectTab', 'toggleFullscreen',
 ]);
 
 const queueCore = require('./extension/queue-core');
@@ -426,6 +426,7 @@ async function callBridgeOrNative(action, payload = {}, timeoutMs = 8000) {
   if (action === 'screensOff') return screensOff();
 
   if (action === 'selectTab') return selectTab(payload);
+  if (action === 'toggleFullscreen') return toggleFullscreen();
   if (tabs.connectedCount() > 0 || tabs.selected()) {
     return callBridge(action, payload, timeoutMs);
   }
@@ -446,7 +447,16 @@ async function callBridgeOrNative(action, payload = {}, timeoutMs = 8000) {
 async function callBridge(action, payload = {}, timeoutMs = 8000) {
   const socket = await waitForSelectedSocket(Math.min(5000, timeoutMs));
   if (!socket) throw new Error('YouTube bridge not connected. Open YouTube in Chrome with the extension loaded.');
+  return callBridgeOn(socket, action, payload, timeoutMs);
+}
+
+// Sends an action to one specific tab's bridge socket and waits for its reply.
+function callBridgeOn(socket, action, payload = {}, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
+    if (!socket || socket.readyState !== 1) {
+      reject(new Error('YouTube bridge not connected. Open YouTube in Chrome with the extension loaded.'));
+      return;
+    }
     const id = reqId++;
     const timer = setTimeout(() => {
       pending.delete(id);
@@ -506,8 +516,18 @@ function syncTabs(force = false) {
     if (sel && sel.status) {
       state.lastStatus = sel.status;
       state.lastStatusAt = Date.now();
-      broadcast({ type: 'status', status: sel.status, bridgeConnected: state.bridgeConnected });
+      broadcast({ type: 'status', status: sel.status, bridgeConnected: state.bridgeConnected, ...fsPublicState() });
     }
+  }
+  // The fullscreen tab closed for good: leave fullscreen and restore windows.
+  if (fsSession.on && fsSession.tabKey && !fsBusy && !tabs.sockets().some((x) => x.key === fsSession.tabKey)) {
+    if (!fsGoneSince) fsGoneSince = Date.now();
+    if (Date.now() - fsGoneSince > 15000) {
+      fsBusy = true;
+      exitFullscreen('tab closed').catch(() => {}).finally(() => { fsBusy = false; });
+    }
+  } else {
+    fsGoneSince = 0;
   }
   const sig = tabs.signature();
   if (force || changed || sig !== tabsSig) {
@@ -564,13 +584,21 @@ function attachBridgeTab(socket, url) {
   socket.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(String(raw)); } catch { return; }
+    if (msg && msg.type === 'fullscreenExited') {
+      // The user left fullscreen on the PC (F11 or Esc).
+      if (fsSession.on && !fsBusy) {
+        fsBusy = true;
+        exitFullscreen('pc').catch(() => {}).finally(() => { fsBusy = false; });
+      }
+      return;
+    }
     if (msg && msg.type === 'status' && msg.status && typeof msg.status === 'object') {
       tabs.update(key, msg.status);
       // Only the controlled tab drives Now Playing; other tabs just update the list.
       if (key === tabs.selectedKey) {
         state.lastStatus = msg.status;
         state.lastStatusAt = Date.now();
-        broadcast({ type: 'status', status: msg.status, bridgeConnected: true });
+        broadcast({ type: 'status', status: msg.status, bridgeConnected: true, ...fsPublicState() });
       }
       syncTabs();
       return;
@@ -597,6 +625,122 @@ function attachBridgeTab(socket, url) {
     }
     syncTabs();
   });
+}
+
+// ------------------------------------------------------------ Fullscreen
+// The remote's Fullscreen button, for the controlled YouTube tab:
+//  1. the tab comes to the front and puts a short marker in its title;
+//  2. the Windows helper finds that window by the marker;
+//  3. the extension puts that browser window in Chrome fullscreen (on the
+//     monitor it is on) and the page stretches the player over the screen;
+//  4. the helper minimizes every other visible window and remembers them.
+// Tapping again reverses it and restores the minimized windows.
+const fsCore = require('./lib/fullscreen-core');
+const FS_STATE_FILE = process.env.YT_REMOTE_FULLSCREEN_STATE_FILE || path.join(__dirname, '.fullscreen-windows.json');
+const FS_SCRIPT = path.join(__dirname, 'scripts', 'fullscreen-windows.ps1');
+let fsSession = fsCore.loadSession(FS_STATE_FILE + '.session.json');
+let fsBusy = false;
+let fsGoneSince = 0;
+
+function saveFsSession() {
+  try {
+    const f = FS_STATE_FILE + '.session.json';
+    if (fsSession.on) fs.writeFileSync(f, JSON.stringify(fsSession));
+    else if (fs.existsSync(f)) fs.unlinkSync(f);
+  } catch (_) {}
+}
+
+function runWindowsHelper(mode, extra = {}) {
+  const args = fsCore.helperArgs(FS_SCRIPT, mode, { ...extra, stateFile: FS_STATE_FILE });
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', args, { windowsHide: true, cwd: path.dirname(FS_SCRIPT) });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => { out += c.toString(); });
+    child.stderr.on('data', (c) => { err += c.toString(); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) { reject(new Error(err.trim() || ('windows helper exited ' + code))); return; }
+      const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || '{}';
+      try { resolve(JSON.parse(line)); } catch (_) { reject(new Error('windows helper returned invalid output')); }
+    });
+  });
+}
+
+function fsPublicState() {
+  return { fullscreen: !!fsSession.on, fullscreenTab: fsSession.on ? fsSession.tabKey : null };
+}
+
+function broadcastFullscreen() {
+  broadcast({ type: 'fullscreen', ...fsPublicState() });
+}
+
+async function exitFullscreen(reason) {
+  const tabKey = fsSession.tabKey;
+  let restored = 0;
+  try {
+    const sock = tabKey && tabs.sockets().find((s) => s.key === tabKey);
+    if (sock) await callBridgeOn(sock.socket, 'fsExit', {}, 6000);
+    else await callBridge('fsExit', {}, 6000).catch(() => {});
+  } catch (_) {}
+  if (process.platform === 'win32') {
+    try {
+      const r = await runWindowsHelper('restore');
+      restored = Number(r && r.restored) || 0;
+    } catch (_) {}
+  }
+  fsSession = { on: false, tabKey: null, windowId: null };
+  saveFsSession();
+  broadcastFullscreen();
+  return { ok: true, fullscreen: false, restoredWindows: restored, reason: reason || 'toggle' };
+}
+
+async function enterFullscreen() {
+  const sel = tabs.selected();
+  if (!sel || !sel.socket) throw new Error('No YouTube tab is connected. Open YouTube in Chrome with the extension loaded.');
+  const tabKey = sel.key;
+  const marker = 'YTRFS' + crypto.randomBytes(5).toString('hex');
+  await callBridgeOn(sel.socket, 'fsPrepare', { marker }, 6000);
+  let target = null;
+  if (process.platform === 'win32') {
+    for (let i = 0; i < 8 && !target; i += 1) {
+      await new Promise((r) => setTimeout(r, 250));
+      try {
+        const f = await runWindowsHelper('find', { marker });
+        if (f && f.ok && f.target) target = String(f.target);
+      } catch (_) {}
+    }
+  }
+  const entered = await callBridgeOn(sel.socket, 'fsEnter', {}, 6000);
+  let minimized = 0;
+  let warning = null;
+  if (process.platform !== 'win32') {
+    warning = 'Minimizing other windows is only supported on Windows.';
+  } else if (!target) {
+    warning = 'Could not find the Chrome window, so other windows were left as they are.';
+  } else {
+    try {
+      const m = await runWindowsHelper('minimize', { target });
+      minimized = m && Array.isArray(m.minimized) ? m.minimized.length : 0;
+    } catch (e) {
+      warning = 'Could not minimize other windows: ' + e.message;
+    }
+  }
+  fsSession = { on: true, tabKey, windowId: entered && entered.windowId != null ? entered.windowId : null };
+  saveFsSession();
+  broadcastFullscreen();
+  const status = entered && entered.status ? entered.status : undefined;
+  return { ok: true, fullscreen: true, minimizedWindows: minimized, warning, status };
+}
+
+async function toggleFullscreen() {
+  if (fsBusy) throw new Error('Fullscreen is busy, try again in a moment');
+  fsBusy = true;
+  try {
+    return fsSession.on ? await exitFullscreen('toggle') : await enterFullscreen();
+  } finally {
+    fsBusy = false;
+  }
 }
 
 function contentType(filePath) {
@@ -772,7 +916,7 @@ async function handleApi(req, res, pathname) {
     if (pathname === '/api/status' && req.method === 'GET') {
       if (!requireAuth(req, res, {}, { mutating: false })) return;
       if (!state.bridgeConnected && !(await cdp.isCdpReady())) {
-        sendJson(res, 200, { bridgeConnected: false, basicMode: !!basicStatus, status: basicStatus });
+        sendJson(res, 200, { bridgeConnected: false, basicMode: !!basicStatus, status: basicStatus, ...fsPublicState() });
         return;
       }
       try {
@@ -780,12 +924,13 @@ async function handleApi(req, res, pathname) {
         const status = response.status || response;
         state.lastStatus = status;
         state.lastStatusAt = Date.now();
-        sendJson(res, 200, { bridgeConnected: true, status, tabs: tabs.snapshot() });
+        sendJson(res, 200, { bridgeConnected: true, status, tabs: tabs.snapshot(), ...fsPublicState() });
       } catch (e) {
         sendJson(res, 200, {
           bridgeConnected: state.bridgeConnected || await cdp.isCdpReady(),
           status: state.lastStatus,
           error: e.message,
+          ...fsPublicState(),
         });
       }
       return;
@@ -826,9 +971,9 @@ async function handleApi(req, res, pathname) {
       if (result && result.status) {
         state.lastStatus = result.status;
         state.lastStatusAt = Date.now();
-        broadcast({ type: 'status', status: result.status, bridgeConnected: true });
+        broadcast({ type: 'status', status: result.status, bridgeConnected: true, ...fsPublicState() });
       }
-      sendJson(res, 200, { ok: true, result });
+      sendJson(res, 200, { ok: true, result, ...fsPublicState() });
       return;
     }
 
@@ -884,6 +1029,7 @@ wss.on('connection', (socket, req) => {
     bridgeConnected: state.bridgeConnected,
     status: state.lastStatus,
     tabs: tabs.snapshot(),
+    ...fsPublicState(),
   }));
   socket.on('close', () => uiClients.delete(socket));
 });

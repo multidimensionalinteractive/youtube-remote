@@ -202,7 +202,10 @@
         <button id="btnPrev" type="button">Previous</button>
         <button id="btnNext" type="button">Next</button>
       </div>
-      <button id="btnScreensOff" type="button" style="width:100%;margin-top:8px;">Screens off</button>
+      <div class="grid2" style="margin-top:8px;">
+        <button id="btnScreensOff" type="button">Screens off</button>
+        <button id="btnFullscreen" type="button" title="Fullscreen the video you control and minimize other windows">Fullscreen</button>
+      </div>
       <button id="btnStopAfter" type="button" style="width:100%;margin-top:8px;">Stop after this video: Off</button>
       <div class="meta" style="margin-top:12px;">YouTube player <span id="ytVolState">needs extension</span></div>
       <div class="volrow" style="margin-top:12px;">
@@ -496,6 +499,14 @@ $('queueClear').onclick = () => {
   if (confirm('Clear all ' + queueUi.items.length + ' videos from your queue?')) queueCommand('queueClear', {});
 };
 
+function renderFullscreen(on) {
+  const btn = $('btnFullscreen');
+  if (!btn) return;
+  btn.textContent = on ? 'Exit fullscreen' : 'Fullscreen';
+  btn.classList.toggle('toggle-on', !!on);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+}
+
 function renderStopAfter(on) {
   const btn = $('btnStopAfter');
   if (!btn) return;
@@ -639,6 +650,7 @@ function connectWs() {
   ws.onmessage = (ev) => {
     let msg; try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.tabs) renderTabs(msg.tabs);
+    if (typeof msg.fullscreen === 'boolean') renderFullscreen(msg.fullscreen);
     if (msg.type === 'hello' || msg.type === 'bridge') setBridge(msg.bridgeConnected);
     if (msg.type === 'basic') setBridge(false, msg.basicMode);
     if (msg.status) renderStatus(msg.status);
@@ -734,6 +746,19 @@ $('btnFwd').onclick = () => command('seekBy', { seconds: 10 });
 $('btnPrev').onclick = () => command('prev');
 $('btnNext').onclick = () => command('next');
 $('btnScreensOff').onclick = () => command('screensOff');
+$('btnFullscreen').onclick = async () => {
+  const btn = $('btnFullscreen');
+  btn.disabled = true;
+  try {
+    const data = await command('toggleFullscreen');
+    if (data && typeof data.fullscreen === 'boolean') renderFullscreen(data.fullscreen);
+    const warn = data && data.result && data.result.warning;
+    if (warn) $('globalErr').textContent = warn;
+  } catch (_) {
+  } finally {
+    btn.disabled = false;
+  }
+};
 $('btnStopAfter').onclick = () => command('toggleStopAfter');
 $('btnVolDown').onclick = () => command('volumeBy', { delta: -0.05 });
 $('btnVolUp').onclick = () => command('volumeBy', { delta: 0.05 });
@@ -785,6 +810,7 @@ async function refresh() {
     setBridge(data.bridgeConnected, data.basicMode);
     if (data.status) renderStatus(data.status);
     if (data.tabs) renderTabs(data.tabs);
+    if (typeof data.fullscreen === 'boolean') renderFullscreen(data.fullscreen);
   } catch (_) {}
 }
 

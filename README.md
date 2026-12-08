@@ -34,6 +34,7 @@ The installer never prints your access token. The only place it shows the full p
 - **Phone link + QR code** printed on startup and shown on the PC's own page, so connecting a phone is a scan
 - **Mobile UI** at `http://<host>:8790/` (port configurable) for iPhone and Android
 - **Home screen app**: web app manifest, Android and iOS icons (including maskable), standalone full-screen mode, safe-area aware layout
+- **Fullscreen** button: brings the YouTube tab you control to the front, puts its window and the video in fullscreen on the monitor that window is on, and minimizes every other window on the PC. Tap again to exit fullscreen and bring the minimized windows back
 - **Status pill** (tap): wake PC (small mouse nudge) + show/focus YouTube tab + refresh the remote page
 - **Tab picker**: with several YouTube tabs or windows open, a **tabs** button next to the status pill lists them all (title, thumbnail, playing or paused, which window). Tap one to control it; your pick is remembered and other tabs can no longer take over the remote
 - **Search** via `yt-dlp` (`ytsearch`); choosing a result loads the video in the YouTube tab you are controlling
@@ -109,6 +110,20 @@ Tap **Screens off** to turn the monitors off while audio and video keep playing.
 - It does **not** sleep, hibernate, or lock the PC, and it writes no log files.
 - To turn the screens back on, tap the **status pill** (which runs `wakePC`, a tiny mouse nudge), or move the mouse / press a key at the PC. Background status polling never wakes the screens.
 - Some monitors or GPU drivers ignore `SC_MONITORPOWER` or wake on any input event. If the screens come back on by themselves, check for a device (mouse, controller, webcam app) that is sending input.
+
+## Fullscreen
+
+The **Fullscreen** button sits next to **Screens off**. It works on the YouTube tab you are controlling (see **Multiple YouTube tabs**).
+
+- **First tap:** the controlled tab and its Chrome window come to the front, that window goes into Chrome's fullscreen (the same as pressing F11) on the monitor it is on, and the video is stretched to fill the screen. Then every other visible window on the PC is minimized: other apps and other Chrome windows. The taskbar and desktop are left alone.
+- **Second tap (Exit fullscreen):** the Chrome window goes back to the size it had before (maximized or normal), the video goes back to its normal place on the page, and the windows that were minimized are restored to where they were.
+- Windows that were already minimized before are not touched, and windows you restored yourself in the meantime stay as they are.
+- If you leave fullscreen on the PC with **F11** or **Esc**, the remote notices and restores the minimized windows too, and the button goes back to **Fullscreen**.
+- Browsers only allow a page to go fullscreen from a real click on the PC, so the button uses the extension's window fullscreen plus a CSS layout for the player instead of the web Fullscreen API.
+- Works together with **Screens off**: you can turn the monitors off while fullscreen is on, and the fullscreen layout stays.
+- If the fullscreen tab is closed, fullscreen ends and the minimized windows come back.
+- The button needs the Chrome extension bridge. Minimizing other windows is Windows only (the server runs the fixed helper `scripts/fullscreen-windows.ps1`). The list of minimized windows is saved in `.fullscreen-windows.json` next to `server.js` so it can still be restored after a server restart.
+- After updating, reload the unpacked extension on `chrome://extensions`.
 
 ## Queue (Up next)
 
@@ -351,6 +366,8 @@ If you already run a machine-specific install that binds `0.0.0.0:8790` without 
 | Queue did not advance at the end | Check that **Stop after this video** is Off; the queue also waits while an ad plays |
 | YouTube's next videos list is empty | It only shows on a watch page with a playlist, mix, or autoplay suggestion; YouTube sometimes changes its page layout, and your own queue keeps working either way |
 | Remote keeps switching between YouTube tabs | Update and reload the unpacked extension, then pick a tab from the **tabs** button; older extension builds made tabs take turns |
+| Fullscreen does not minimize other windows | The server must run in your logged-in desktop session; the message under the buttons says if the Chrome window could not be found |
+| Video does not fill the screen in fullscreen | Reload the unpacked extension and refresh the YouTube tab; some YouTube layouts (for example Shorts) keep their own player size |
 | Tabs button does not show | It appears once a YouTube tab with the updated extension is connected; reload the extension and refresh your YouTube tabs |
 | Remote controls the wrong tab after closing one | It fell back to a playing or recent tab (see the yellow note); open the tabs list and tap the one you want |
 | Autostart didn’t run | Check Startup folder shortcut / Task Scheduler task `YouTubeRemoteServer` |

@@ -688,6 +688,127 @@
     if (v) v.currentTime = seconds;
   }
 
+  // ---------------------------------------------------------- Fullscreen
+  // "Video fullscreen" for the remote's Fullscreen button: the browser window
+  // goes fullscreen (done by background.js) and the player is stretched over
+  // the whole page, so the video fills the screen. Browsers only allow the
+  // Fullscreen API from a real click on the PC, so this uses CSS instead.
+  const FS_CLASS = 'yt-remote-video-fs';
+  const FS_STYLE_ID = 'yt-remote-video-fs-style';
+  const FS_CSS = `
+html.${FS_CLASS}, html.${FS_CLASS} body { overflow: hidden !important; background: #000 !important; }
+html.${FS_CLASS} #movie_player {
+  position: fixed !important; inset: 0 !important;
+  width: 100vw !important; height: 100vh !important;
+  max-width: none !important; max-height: none !important;
+  z-index: 2147483000 !important; background: #000 !important;
+}
+html.${FS_CLASS} #movie_player .html5-video-container {
+  position: absolute !important; inset: 0 !important;
+  width: 100% !important; height: 100% !important;
+}
+html.${FS_CLASS} #movie_player video.html5-main-video {
+  position: absolute !important; left: 0 !important; top: 0 !important;
+  width: 100% !important; height: 100% !important;
+  object-fit: contain !important;
+}
+html.${FS_CLASS} body *:not(#movie_player):not(#movie_player *):not(:has(#movie_player)) { visibility: hidden !important; }
+html.${FS_CLASS} #movie_player, html.${FS_CLASS} #movie_player * { visibility: visible; }
+`;
+  let fsOn = false;
+  let fsMarker = '';
+  let fsOriginalTitle = null;
+  let fsMarkerTimer = null;
+
+  function fsEnsureStyle() {
+    if (document.getElementById(FS_STYLE_ID)) return;
+    const st = document.createElement('style');
+    st.id = FS_STYLE_ID;
+    st.textContent = FS_CSS;
+    (document.head || document.documentElement).appendChild(st);
+  }
+  function fsResizePlayer() {
+    try {
+      const p = player();
+      if (p && typeof p.setSize === 'function') p.setSize();
+    } catch (_) {}
+    try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+  }
+  function fsApply(on) {
+    fsOn = !!on;
+    if (fsOn) fsEnsureStyle();
+    document.documentElement.classList.toggle(FS_CLASS, fsOn);
+    setTimeout(fsResizePlayer, 50);
+    setTimeout(fsResizePlayer, 600);
+  }
+
+  // Temporarily put a unique marker in the tab title so the server can find
+  // which Windows window holds this tab. Restored right after.
+  function fsMarkTitle(marker) {
+    if (!/^[A-Za-z0-9]{6,40}$/.test(String(marker || ''))) return;
+    if (!fsMarker) fsOriginalTitle = document.title;
+    fsMarker = String(marker);
+    document.title = fsMarker + ' ' + (fsOriginalTitle || '');
+    if (fsMarkerTimer) clearTimeout(fsMarkerTimer);
+    fsMarkerTimer = setTimeout(fsUnmarkTitle, 8000);
+  }
+  function fsUnmarkTitle() {
+    if (fsMarkerTimer) { clearTimeout(fsMarkerTimer); fsMarkerTimer = null; }
+    if (!fsMarker) return;
+    const cur = document.title || '';
+    if (cur.startsWith(fsMarker)) document.title = cur.slice(fsMarker.length).trim() || fsOriginalTitle || '';
+    fsMarker = '';
+    fsOriginalTitle = null;
+  }
+
+  function fsServerEvent(type) {
+    try {
+      if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type }));
+    } catch (_) {}
+  }
+
+  async function handleFullscreen(action, msg) {
+    switch (action) {
+      case 'fsPrepare': {
+        const r = await chrome.runtime.sendMessage({ action: 'fsPrepare', marker: msg.marker });
+        if (r && r.error) throw new Error(r.error);
+        return { ...(r || { ok: true }), status: getStatus() };
+      }
+      case 'fsEnter': {
+        const r = await chrome.runtime.sendMessage({ action: 'fsEnter' });
+        if (r && r.error) throw new Error(r.error);
+        fsUnmarkTitle();
+        fsApply(true);
+        return { ...(r || { ok: true }), status: getStatus() };
+      }
+      case 'fsExit': {
+        let r = null;
+        try { r = await chrome.runtime.sendMessage({ action: 'fsExit' }); } catch (_) {}
+        fsApply(false);
+        fsUnmarkTitle();
+        return { ...(r || { ok: true }), status: getStatus() };
+      }
+      case 'fsMarkTitle': fsMarkTitle(msg.marker); return { ok: true };
+      case 'fsUserExited': fsApply(false); fsServerEvent('fullscreenExited'); return { ok: true };
+      default: return null;
+    }
+  }
+
+  // After a page load or YouTube navigation inside a fullscreen window, keep
+  // the video filling the screen.
+  async function fsRestoreAfterLoad() {
+    try {
+      if (!(chrome && chrome.storage && chrome.storage.local)) return;
+      const r = await chrome.storage.local.get(['ytRemoteFullscreenWindow']);
+      const saved = r && r.ytRemoteFullscreenWindow;
+      if (!saved) return;
+      const me = await chrome.runtime.sendMessage({ action: 'whoAmI' });
+      if (me && me.windowId === saved.windowId) fsApply(true);
+    } catch (_) {}
+  }
+  document.addEventListener('yt-navigate-finish', () => { if (fsOn) setTimeout(fsResizePlayer, 300); });
+  setTimeout(fsRestoreAfterLoad, 1500);
+
   async function handle(msg) {
     const action = msg.action;
     const v = videoEl();
@@ -800,6 +921,12 @@
         }
         return getStatus();
       }
+      case 'fsPrepare':
+      case 'fsEnter':
+      case 'fsExit':
+      case 'fsMarkTitle':
+      case 'fsUserExited':
+        return await handleFullscreen(action, msg);
       case 'load': {
         const url = msg.url || (msg.videoId ? ('https://www.youtube.com/watch?v=' + msg.videoId) : null);
         if (!url) throw new Error('url required');

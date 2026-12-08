@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YouTube Remote Bridge",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Bridges the local YouTube Remote control page to your open YouTube tabs (pick which one to control), including optional Web Audio bass cut, stop after this video, and a queue.",
   "permissions": [
     "tabs",

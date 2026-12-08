@@ -52,3 +52,7 @@ scripts/yt-debug-chrome.ps1
 
 # Which YouTube tab the remote controls (written by server.js)
 .selected-tab.json
+
+# Windows saved by the Fullscreen button so they can be restored
+.fullscreen-windows.json
+.fullscreen-windows.json.session.json
